@@ -1,0 +1,22 @@
+services:
+  web2api:
+    image: ${WEB2API_IMAGE:-chatgpt-web2api:local}
+    build: .
+    init: false
+    restart: unless-stopped
+    shm_size: 256m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    environment:
+      W2A_API_KEYS: ${W2A_API_KEYS:?Set W2A_API_KEYS in .env}
+      W2A_CHROME_NO_SANDBOX: ${W2A_CHROME_NO_SANDBOX:-0}
+      W2A_SELECTORS_FILE: ${W2A_SELECTORS_FILE:-}
+    volumes:
+      - profile:/data
+    ports:
+      - "127.0.0.1:${WEB2API_PORT:-8080}:8080"
+      - "127.0.0.1:${WEB2API_LOGIN_PORT:-6080}:6080"
+
+volumes:
+  profile:

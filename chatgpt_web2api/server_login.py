@@ -76,12 +76,14 @@ async def run_login():
     password = "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(8))
     password_file.write_text(password + "\n")
 
+    config = Config.load()
+    web_host = os.getenv("W2A_LOGIN_WEB_HOST", "127.0.0.1")
     processes = []
     try:
         chrome = await asyncio.create_subprocess_exec(
-            Config.load().chrome.chrome_path, "--remote-debugging-port=0",
+            config.chrome.chrome_path, "--remote-debugging-port=0",
             f"--user-data-dir={profile}", "--no-first-run", "--no-default-browser-check",
-            "--start-maximized", "https://chatgpt.com/",
+            "--start-maximized", *config.chrome.extra_args, "https://chatgpt.com/",
         )
         processes.append(chrome)
         processes.append(await asyncio.create_subprocess_exec(
@@ -89,7 +91,7 @@ async def run_login():
             str(password_file), "-forever", "-shared", "-noremote",
         ))
         processes.append(await asyncio.create_subprocess_exec(
-            "websockify", "--web=/usr/share/novnc", f"127.0.0.1:{WEB_PORT}",
+            "websockify", "--web=/usr/share/novnc", f"{web_host}:{WEB_PORT}",
             f"127.0.0.1:{VNC_PORT}",
         ))
 
@@ -114,6 +116,8 @@ async def run_login():
             pass
         if await asyncio.wait_for(chrome.wait(), 20) != 0:
             raise RuntimeError("Chrome failed to close cleanly after sign-in")
+        if marker := os.getenv("W2A_LOGIN_MARKER"):
+            Path(marker).touch(mode=0o600)
         print("ChatGPT sign-in completed. Starting the API service.", flush=True)
     finally:
         for process in reversed(processes):

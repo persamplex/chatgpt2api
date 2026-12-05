@@ -56,46 +56,18 @@ import time
 import unicodedata
 
 from .breakers import BreakerKind
+from .selectors import selectors
 
 logger = logging.getLogger(__name__)
 
 
 ATTACHMENT_PROMPT = "Read the attached text file as the full message and respond to its request."
 
-# ChatGPT composer selectors (post-2026 composer redesign).
-#
-# The old composer was a real <textarea id="prompt-textarea">. The new
-# composer is a contenteditable ProseMirror div; the element that still
-# carries id="prompt-textarea" is a HIDDEN fallback (<textarea
-# class="wcDTda_fallbackTextarea">) that overlays the real composer when
-# JS is off. Typing into it does not reach the composer, so the message
-# never lands — every send then fails with "no send button" because the
-# composer is empty. These selectors target the real, interactive nodes.
-#
-# COMPOSER_SELECTOR is the primary target; the #prompt-textarea fallback
-# is kept as a last-resort so the driver still works if ChatGPT rolls
-# the composer back (or on an A/B holdout that hasn't shipped the new
-# UI). Both are tried in preference order by the helpers below.
-COMPOSER_SELECTOR = 'div[role="textbox"]#prompt-textarea, div[role="textbox"].ProseMirror'
-COMPOSER_FALLBACK_SELECTOR = "textarea#prompt-textarea"
-
-# The send button. The new composer has no data-testid="send-button" —
-# its affordances are composer-plus-btn and dictation, plus a
-# stop-button while generating. The send affordance is the submit
-# <button> inside the composer form whose aria-label is "send" (and
-# which is not the stop button). We match by aria-label first, then by
-# the legacy testid for older deployments.
-SEND_BUTTON_SELECTOR = 'button[aria-label*="Send" i]:not([data-testid="stop-button"])'
-SEND_BUTTON_FALLBACK_SELECTOR = 'button[data-testid="send-button"]'
-# P2.5: broader fallback — a submit-type button inside the COMPOSER FORM
-# (scoped to the form containing #prompt-textarea, not page-global, to avoid
-# hitting login/search/feedback forms if the page is displaced). If ChatGPT
-# changes the aria-label (selector drift), a submit-type button inside the
-# composer form is still the send affordance. This is the LAST resort.
-SEND_BUTTON_BROAD_SELECTOR = (
-    'form:has(#prompt-textarea) button[type="submit"],'
-    'form:has(.ProseMirror) button[type="submit"]'
-)
+# Resolve the editor first, then narrow send candidates to its form.
+COMPOSER_SELECTOR = selectors()["composer"]["editor"]
+COMPOSER_FALLBACK_SELECTOR = selectors()["composer"]["fallback"]
+SEND_BUTTON_SELECTOR = selectors()["send"]["label"]
+SEND_BUTTON_FALLBACK_SELECTOR = selectors()["send"]["test_id"]
 
 # Send-button readiness poll. After a prior send completes (or under parallel
 # mode, where the MutationLock releases the instant a send finishes), ChatGPT's
@@ -140,8 +112,8 @@ class ChatGPTDom:
             result = await d._js(
                 "(function(){"
                 f"  return JSON.stringify({{"
-                f"    ready: !!document.querySelector('{COMPOSER_SELECTOR}')"
-                f"         || !!document.querySelector('{COMPOSER_FALLBACK_SELECTOR}')"
+                f"    ready: !!document.querySelector({json.dumps(COMPOSER_SELECTOR)})"
+                f"         || !!document.querySelector({json.dumps(COMPOSER_FALLBACK_SELECTOR)})"
                 "  });"  # {{ opens the object literal; a single } closes it
                 "})()"
             )
@@ -209,9 +181,9 @@ class ChatGPTDom:
         # 'no composer') so the verify step reads the right element.
         focus_result = await d._js(
             "(function() {"
-            f"  var el = document.querySelector('{COMPOSER_SELECTOR}');"
+            f"  var el = document.querySelector({json.dumps(COMPOSER_SELECTOR)});"
             "  if (el) { el.focus(); return 'composer'; }"
-            f"  var fb = document.querySelector('{COMPOSER_FALLBACK_SELECTOR}');"
+            f"  var fb = document.querySelector({json.dumps(COMPOSER_FALLBACK_SELECTOR)});"
             "  if (fb) { fb.focus(); return 'fallback'; }"
             "  return 'no composer';"
             "})()"
@@ -400,7 +372,7 @@ class ChatGPTDom:
                 end -= 1
             if len(text) > chunk_size:
                 focused = await d._js_strict(
-                    f"document.querySelector('{selector}') === document.activeElement")
+                    f"document.querySelector({json.dumps(selector)}) === document.activeElement")
                 if focused not in (True, "true"):
                     raise SendReadinessError(f"Composer lost focus after {offset} characters")
             result = await d._cdp("Input.insertText", {"text": text[offset:end]},
@@ -462,7 +434,7 @@ class ChatGPTDom:
         try:
             actual = await d._js_strict(
                 "(function(){"
-                f"  var el = document.querySelector('{selector}');"
+                f"  var el = document.querySelector({json.dumps(selector)});"
                 "  if (!el) return null;"
                 "  if (el.tagName === 'TEXTAREA') return el.value;"
                 # Recursive DOM extractor: walks all descendant nodes,
@@ -548,7 +520,7 @@ class ChatGPTDom:
             const groups = [
                 document.querySelectorAll(__D.testId),
                 form ? form.querySelectorAll(__D.label) : [],
-                form ? form.querySelectorAll('button[type="submit"]') : []
+                form ? form.querySelectorAll(__D.submit) : []
             ];
             for (const group of groups) {
                 for (const button of group) {
@@ -564,14 +536,15 @@ class ChatGPTDom:
             }
             return JSON.stringify({status: 'send button absent, disabled, or covered'});
         })()"""
-        selectors = {
+        locator_data = {
             "editor": COMPOSER_SELECTOR + ", " + COMPOSER_FALLBACK_SELECTOR,
             "testId": SEND_BUTTON_FALLBACK_SELECTOR,
             "label": SEND_BUTTON_SELECTOR,
+            "submit": selectors()["send"]["form_submit"],
         }
         deadline = time.monotonic() + SEND_BUTTON_POLL_MAX_WAIT_S
         while True:
-            state = json.loads(await d._js_with_data_strict(probe, selectors))
+            state = json.loads(await d._js_with_data_strict(probe, locator_data))
             if state["status"] == "ready":
                 break
             if time.monotonic() >= deadline:
@@ -675,8 +648,8 @@ class ChatGPTDom:
         try:
             snapshot = await d._js_strict(
                 "(function(){"
-                "  var composer = document.querySelector('" + COMPOSER_SELECTOR + "')"
-                "       || document.querySelector('" + COMPOSER_FALLBACK_SELECTOR + "');"
+                "  var composer = document.querySelector(" + json.dumps(COMPOSER_SELECTOR) + ")"
+                "       || document.querySelector(" + json.dumps(COMPOSER_FALLBACK_SELECTOR) + ");"
                 "  var sendCandidates = document.querySelectorAll('button[type=\"submit\"], button[aria-label*=\"Send\" i], button[data-testid=\"send-button\"]');"
                 "  var enabledSend = Array.prototype.filter.call(sendCandidates, function(b){ return !b.disabled; });"
                 "  var stopBtn = document.querySelector('[data-testid=\"stop-button\"], button[aria-label*=\"Stop\" i]');"

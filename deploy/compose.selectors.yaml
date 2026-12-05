@@ -1,0 +1,6 @@
+services:
+  web2api:
+    environment:
+      W2A_SELECTORS_FILE: /config/selectors.json
+    volumes:
+      - ./deploy/selectors.override.json:/config/selectors.json:ro

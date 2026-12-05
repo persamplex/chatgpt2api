@@ -312,6 +312,8 @@ class Config:
 
     def _apply_env(self) -> None:
         _env = os.environ.get
+        if _as_bool(_env("W2A_CHROME_NO_SANDBOX")):
+            self.chrome.extra_args.append("--no-sandbox")
         if v := _env("W2A_CHROME_PATH"):
             self.chrome.chrome_path = v
         if v := _env("W2A_USER_DATA_DIR"):
