@@ -1,0 +1,37 @@
+name: Build container
+
+on:
+  push:
+    branches: [main, server-deployment]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and verify container
+        run: |
+          docker build --tag chatgpt-web2api:ci .
+          docker run --rm --entrypoint python chatgpt-web2api:ci -c 'from chatgpt_web2api import __version__; print(__version__)'
+          if docker run --rm chatgpt-web2api:ci; then exit 1; fi
+      - name: Publish image
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          ref="${GITHUB_REF_NAME}"
+          case "${GITHUB_REF}" in
+            refs/heads/main) ref=latest ;;
+            refs/heads/server-deployment) ref=edge ;;
+          esac
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker tag chatgpt-web2api:ci "$image:$ref"
+          docker push "$image:$ref"
+          docker tag chatgpt-web2api:ci "$image:sha-${GITHUB_SHA:0:12}"
+          docker push "$image:sha-${GITHUB_SHA:0:12}"
