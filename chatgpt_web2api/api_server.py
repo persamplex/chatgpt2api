@@ -12,6 +12,7 @@ from __future__ import annotations
 import os
 import hashlib
 import asyncio
+import hmac
 import json
 import logging
 import time
@@ -99,14 +100,20 @@ class APIServer:
     def _check_auth(self, request: web.Request) -> web.Response | None:
         """Check API key if configured. Returns error response or None."""
         keys = self._config.server.api_keys
-        if not keys:
+        require_api_key = self._config.server.require_api_key
+        if not keys and not require_api_key:
             return None
         auth = request.headers.get("Authorization", "")
         if auth.startswith("Bearer "):
             key = auth[7:]
-        else:
+        elif not require_api_key:
             key = request.query.get("key", "")
-        if key not in keys:
+        else:
+            key = ""
+        if not key or not any(
+            hmac.compare_digest(key.encode("utf-8"), value.encode("utf-8"))
+            for value in keys
+        ):
             return web.json_response(
                 {"error": {"message": "Invalid API key", "type": "auth_error"}},
                 status=401,
@@ -133,6 +140,9 @@ class APIServer:
         would lag reality. Event-derived fields (started_at, last_error,
         last_successful_send_at, requests_served) are tracked on the instance.
         """
+        if self._config.server.require_api_key and (err := self._check_auth(request)) is not None:
+            return err
+
         import urllib.request
 
         driver_connected = bool(self._driver.is_connected)
