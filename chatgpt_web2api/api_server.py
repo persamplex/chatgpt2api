@@ -69,6 +69,14 @@ class APIServer:
         self._temporary_default = os.getenv("W2A_TEMPORARY_CHAT", "").lower() in {"1","true","yes"}
         self._using_temporary = False
         self._failed_requests = {}
+        self._request_queue = asyncio.Lock()
+        self._warm_task = None
+        from .warm_state import WarmState
+        self._warm_state = WarmState()
+        self._warm_enabled = os.getenv("W2A_WARM_SHADOW", "0") == "1"
+
+        from .recovery_manager import RecoveryManager
+        self._recovery = RecoveryManager(driver)
         self._request_count = 0
         # Health telemetry (event-derived, not polled). These are the only
         # fields that make sense to cache: they mark WHEN something happened,
@@ -94,6 +102,92 @@ class APIServer:
         self.app.router.add_get("/v1/projects", self._handle_projects)
         self.app.router.add_get("/health", self._handle_health)
         self.app.router.add_get("/", self._handle_health)
+        self.app.on_cleanup.append(self._stop_warm_task)
+        if self._warm_enabled and os.getenv("W2A_STARTUP_WARM_SHADOW","0")=="1":
+            self.app.on_startup.append(self._start_warm_task)
+
+    async def _start_warm_task(self, app):
+        self._schedule_warm_shadow("instant", self._request_count)
+
+    async def _stop_warm_task(self, app):
+        if self._warm_task is not None:
+            self._warm_task.cancel()
+            await asyncio.gather(self._warm_task, return_exceptions=True)
+
+    def _schedule_warm_shadow(self, effort, request_number):
+        if not self._warm_enabled or self._parallel_tabs:
+            return
+        if self._request_count != request_number:
+            return
+        if self._warm_task is not None and not self._warm_task.done():
+            return
+        self._warm_task = asyncio.create_task(self._warm_shadow(effort, request_number))
+
+    async def _warm_shadow(self, effort, request_number):
+        # Warm only a blank private view, never generate/send a message.
+        # Lock order matches the normal REST request path.
+        try:
+            async with self._request_queue:
+                if self._request_count != request_number:
+                    logger.info("Warm shadow skipped: newer request")
+                    return
+                async with MutationLock(self._cdp_port, None):
+                    await self._prepare_warm_shadow(effort, request_number)
+        except Exception as exc:
+            logger.info("Warm shadow preparation skipped: %s",type(exc).__name__)
+
+    async def _prepare_warm_shadow(self, effort, request_number):
+        if self._request_count != request_number or self._recovery.dirty or self._breakers.first_open() is not None:
+            logger.info("Warm shadow skipped: recovery or circuit breaker")
+            return
+        from .spa_navigation import navigate_fresh, archived_draft, matching_draft_predicate
+        from .model_modes import UI
+        from .dom_wait import wait_dom
+        started = time.monotonic()
+        # A terminal response may arrive slightly ahead of the UI's
+        # transition to idle. Never navigate away from active generation.
+        if not await wait_dom(self._driver,
+            "()=>!document.querySelector('[data-testid=stop-button]')",5):
+            logger.info("Warm shadow skipped: generation still active")
+            return
+        # Only warm a signed-in, idle UI with an empty composer. Never
+        # navigate a verification screen, active generation or unsent draft.
+        from .selectors import selectors, visible_editor
+        editor=visible_editor(json.dumps(selectors()["composer"]["editor"]+", "+selectors()["composer"]["fallback"]))
+        safe="(()=>{const e="+editor+";return location.origin==='https://chatgpt.com'&&!!document.querySelector('button[aria-label=\"Select ChatGPT model\"]')&&!!e&&!(e.value||e.textContent||'').trim()&&!document.querySelector('[data-testid=stop-button]');})()"
+        if await self._driver._js_strict(safe,timeout=3) is not True:
+            # At startup the dedicated profile may restore the exact archived
+            # temporary draft. Only the existing guarded SPA path can clear it.
+            saved=archived_draft()
+            document=await self._driver._js_strict("performance.timeOrigin",timeout=3) if saved else None
+            if (not saved or not isinstance(document,(int,float)) or
+                await self._driver._js_strict("("+matching_draft_predicate(document,saved)+")()",timeout=3) is not True):
+                logger.info("Warm shadow skipped: UI not safe to prepare")
+                return
+        self._warm_state.invalidate()
+        # On this profile the New chat UI opens a normal-chat draft.
+        # Prefer direct ordinary navigation, off the request path, to avoid it.
+        prefer_full=os.getenv("W2A_WARM_FULL_NAVIGATION","0")=="1"
+        if prefer_full or not await navigate_fresh(self._driver, True):
+            if await self._driver._js_strict(safe,timeout=3) is not True:
+                logger.info("Warm shadow skipped: UI not safe after SPA attempt")
+                return
+            logger.info("V10 warm fallback: preparing full navigation before next request")
+            await self._driver.navigate_new_chat(temporary=True,force_full=True)
+        # A warm token authorizes navigation reuse ONLY. If an API request
+        # arrived during preparation, don't hold the queue for redundant
+        # model/privacy menu checks: the actual request always checks both.
+        if self._request_count==request_number:
+            controls=UI(self._driver)
+            await controls.set_effort(effort)
+            await controls.unpersonalized()
+        else:
+            logger.info("Warm navigation ready; queued request will verify model/privacy")
+        await self._warm_state.record(self._driver,effort)
+        if self._warm_state.view is not None:
+            logger.info("Warm shadow view prepared in %.3fs",time.monotonic()-started)
+        else:
+            logger.info("Warm shadow skipped: final blank verification failed")
 
     # ── Auth ──────────────────────────────────────────────────
 
@@ -208,43 +302,10 @@ class APIServer:
     async def _handle_models(self, request: web.Request) -> web.Response:
         if err := self._check_auth(request):
             return err
-        try:
-            raw = await self._driver.get_models()
-        except Exception:
-            raw = []
-
-        models = []
-        for m in raw:
-            slug = m.get("slug", "")
-            models.append(
-                {
-                    "id": slug,
-                    "object": "model",
-                    "created": 1700000000,
-                    "owned_by": "chatgpt-web",
-                }
-            )
-
-        if not models:
-            for slug in ["auto", "gpt-5-5", "gpt-5-mini"]:
-                models.append(
-                    {
-                        "id": slug,
-                        "object": "model",
-                        "created": 1700000000,
-                        "owned_by": "chatgpt-web",
-                    }
-                )
-
-        if not any(model["id"] == SHADOW_MODEL for model in models):
-            models.append({
-                "id": SHADOW_MODEL,
-                "object": "model",
-                "created": 1700000000,
-                "owned_by": "chatgpt-web",
-            })
-
-        return web.json_response({"object": "list", "data": models})
+        from .model_modes import MODEL_IDS
+        return web.json_response({"object":"list","data":[
+            {"id":m,"object":"model","created":1700000000,"owned_by":"chatgpt-web"}
+            for m in MODEL_IDS]})
 
     async def _handle_projects(self, request: web.Request) -> web.Response:
         if err := self._check_auth(request):
@@ -261,6 +322,7 @@ class APIServer:
             return err
 
         self._request_count += 1
+        request_number = self._request_count
 
         try:
             body = await request.json()
@@ -277,26 +339,26 @@ class APIServer:
                 status=400,
             )
 
-        model = body.get("model", self._config.chatgpt.default_model)
-        shadow = model == SHADOW_MODEL
+        from .model_modes import resolve_mode, ID_RE, UI
         stream = body.get("stream", False)
-        project_id = (
-            body.get("project_id")
-            or body.get("gizmo_id")
-            or (body.get("metadata", {}) or {}).get("project_id")
-            or (None if shadow else self._config.chatgpt.default_project_id)
-        )
-        conversation_id = body.get("conversation_id")
-
         temporary = body.get("temporary_chat", self._temporary_default)
         if not isinstance(temporary, bool):
-            return web.json_response({"error": {"message": "temporary_chat must be boolean"}}, status=400)
-        temporary = shadow or temporary
+            return web.json_response({"error":{"message":"temporary_chat must be boolean"}},status=400)
+        try:
+            model, shadow, effort = resolve_mode(body.get("model", self._config.chatgpt.default_model), temporary)
+        except ValueError as exc:
+            return web.json_response({"error":{"message":str(exc)}},status=400)
+        temporary = shadow
+        project_id = (body.get("project_id") or body.get("gizmo_id")
+            or (body.get("metadata", {}) or {}).get("project_id")
+            or (None if shadow else self._config.chatgpt.default_project_id))
+        conversation_id = body.get("conversation_id")
+        if conversation_id is not None and (not isinstance(conversation_id,str) or not ID_RE.fullmatch(conversation_id)):
+            return web.json_response({"error":{"message":"conversation_id must be a UUID, not a URL"}},status=400)
         if temporary and (conversation_id or project_id):
-            return web.json_response(
-                {"error": {"message": "Temporary mode cannot be combined with a conversation or project ID"}},
-                status=400,
-            )
+            return web.json_response({"error":{"message":"Shadow cannot continue a saved conversation or project"}},status=400)
+        if "conversation_url" in body:
+            return web.json_response({"error":{"message":"Use conversation_id, not conversation_url"}},status=400)
 
         # Build conversation text from all messages
         # Includes prior assistant context for stateless clients (OpenAI SDK)
@@ -340,8 +402,8 @@ class APIServer:
             prefix = "[System Instructions]\n" + "\n".join(system_parts) + "\n\n"
         full_text = prefix + "\n".join(conversation_lines)
 
-        model_slug = MODEL_MAP.get(model, model)
-        response_model = SHADOW_MODEL if shadow else model_slug
+        model_slug = "gpt-6.2-thinking" if effort != "instant" else "gpt-6.2"
+        response_model = model
         timeout = self._config.server.request_timeout
 
         logger.info(
@@ -382,7 +444,9 @@ class APIServer:
                 _port, _key = resolve_mutation_lock(self._driver, True)
             else:
                 _port, _key = self._cdp_port, None
-            async with MutationLock(_port, _key):
+            queued_at=time.monotonic()
+            async with self._request_queue, MutationLock(_port, _key):
+                logger.info("API queue wait %.3fs",time.monotonic()-queued_at)
                 # Drift guard (parallel mode only): if the owned target changed
                 # while we waited for the lock, the key we hold no longer names
                 # the active tab. Fail retryably instead of mutating under a
@@ -407,53 +471,50 @@ class APIServer:
                         "type": "invalid_request_error", "code": "duplicate_failed_request"}},
                         status=422, headers={"x-should-retry":"false"})
                 try:
-                    # Decide: continue existing conversation or start fresh?
+                    # No implicit conversation sharing between API requests.
+                    await self._recovery.prepare()
+                    nav_started = time.monotonic()
                     if temporary:
-                        if not self._using_temporary or not await self._driver.on_temporary_page():
+                        if not await self._warm_state.consume(self._driver,effort):
                             await self._driver.navigate_new_chat(temporary=True)
-                        self._using_temporary = True
+                        else:
+                            logger.info("Smart warm view validated; navigation reused")
                     elif conversation_id:
-                        # Explicit conversation_id from client — navigate to it
+                        self._warm_state.invalidate()
                         await self._driver.navigate_conversation(conversation_id)
-                    elif (
-                        not self._using_temporary and self._last_conv_id
-                        and self._driver._current_conv_id == self._last_conv_id
-                        and project_id == self._last_project_id
-                        and not system_parts
-                    ):
-                        # Same session, same project, no system prompt override — continue.
-                        # Reconcile against the live tab before sending: another process
-                        # sharing the Chrome tab may have navigated it since our last turn,
-                        # which would leave _current_conv_id stale. ensure_current_conversation
-                        # verifies location.href and navigates back if needed (fail-closed).
-                        logger.info("Continuing conversation: %s", self._last_conv_id)
-                        await self._driver.ensure_current_conversation(self._last_conv_id)
                     else:
-                        # Fresh chat
+                        self._warm_state.invalidate()
                         await self._driver.navigate_new_chat(gizmo_id=project_id)
                         self._last_project_id = project_id
 
+                    logger.info("Pre-send navigation %.3fs",time.monotonic()-nav_started)
                     self._using_temporary = temporary
-                    # Select model if specified (non-fatal on failure)
-                    if model_slug and model_slug != "auto":
-                        selected = await self._driver.select_model(model_slug)
-                        if not selected:
-                            logger.warning(
-                                "Could not select model '%s', proceeding with active model",
-                                model_slug,
-                            )
-
-                    if temporary and not await self._driver.on_temporary_page():
-                        raise RuntimeError("Temporary chat URL lost before send")
+                    controls = UI(self._driver)
+                    mode_started = time.monotonic()
+                    await controls.set_effort(effort)
+                    if temporary:
+                        await controls.unpersonalized()
+                    logger.info("Pre-send mode/privacy %.3fs",time.monotonic()-mode_started)
+                    if conversation_id:
+                        url = await self._driver._js_strict("location.href")
+                        if not self._driver._is_url_at_conversation(url, conversation_id):
+                            raise RuntimeError("Requested conversation not confirmed")
+                    successful_before = self._last_successful_send_at
                     if stream:
                         response = await self._stream_response(request, response_model, full_text, timeout)
                     else:
                         response = await self._full_response(request, response_model, full_text, timeout)
                     if not response.get("send_failed", False):
+                        if (temporary and response.status == 200 and
+                            self._last_successful_send_at != successful_before):
+                            self._schedule_warm_shadow(effort, request_number)
                         return response
-                except (Exception, asyncio.CancelledError):
+                except (Exception, asyncio.CancelledError) as exc:
+                    self._warm_state.invalidate()
+                    self._recovery.mark_failed(exc)
                     self._failed_requests[fingerprint] = time.monotonic() + 300
                     raise
+                self._recovery.mark_failed(RuntimeError("stream failed"))
                 self._failed_requests[fingerprint] = time.monotonic() + 300
                 return response
 
@@ -504,6 +565,9 @@ class APIServer:
         - Everything else stays a 500 ``server_error`` (a real failure, not
           retriable).
         """
+        from .model_modes import ModeUnavailable
+        if isinstance(exc, ModeUnavailable):
+            return web.json_response({"error":{"message":str(exc),"code":"model_or_privacy_unavailable"}},status=503)
         if isinstance(exc, RateLimitError):
             retry_after = str(int(exc.retry_after))
             return web.json_response(
@@ -597,19 +661,21 @@ class APIServer:
         # P1: resolve model-aware detector budgets from config.
         from .completion_detector import DetectorBudgets
 
-        budgets = DetectorBudgets.from_config(self._config.chatgpt, model)
+        backend_model = "gpt-6.2-thinking" if model.endswith(("-medium","-high")) else "gpt-6.2"
+        budgets = DetectorBudgets.from_config(self._config.chatgpt, backend_model)
 
         async def _send_and_collect() -> str:
             collected = ""
             async for chunk in self._driver.send_and_stream(
-                text, timeout=timeout, budgets=budgets, model="auto" if model == SHADOW_MODEL else model,
+                text, timeout=timeout, budgets=budgets, model=backend_model,
             ):
                 collected += chunk.delta
             return collected
 
         full_text = await _send_and_collect()
 
-        conv_id = self._driver._current_conv_id or ""
+        from .model_modes import public_conversation_id
+        conv_id = public_conversation_id(model, self._driver._current_conv_id)
         self._last_conv_id = conv_id
         self._last_successful_send_at = time.time()
 
@@ -619,7 +685,7 @@ class APIServer:
                 "object": "chat.completion",
                 "created": int(time.time()),
                 "model": model,
-                "conversation_id": conv_id,
+                **({"conversation_id": conv_id} if conv_id is not None else {}),
                 "choices": [
                     {
                         "index": 0,
@@ -649,7 +715,8 @@ class APIServer:
         # P1: resolve model-aware detector budgets from config.
         from .completion_detector import DetectorBudgets
 
-        budgets = DetectorBudgets.from_config(self._config.chatgpt, model)
+        backend_model = "gpt-6.2-thinking" if model.endswith(("-medium","-high")) else "gpt-6.2"
+        budgets = DetectorBudgets.from_config(self._config.chatgpt, backend_model)
 
         async def _preflight() -> None:
             """Raise RateLimitError if the pop-up is present right now."""
@@ -706,7 +773,7 @@ class APIServer:
 
         try:
             async for chunk in self._driver.send_and_stream(
-                text, timeout=timeout, budgets=budgets, model="auto" if model == SHADOW_MODEL else model,
+                text, timeout=timeout, budgets=budgets, model=backend_model,
             ):
                 if chunk.delta:
                     await self._send_sse(
@@ -726,7 +793,8 @@ class APIServer:
                         },
                     )
                 if chunk.finish_reason:
-                    conv_id = self._driver._current_conv_id or ""
+                    from .model_modes import public_conversation_id
+                    conv_id = public_conversation_id(model, self._driver._current_conv_id)
                     self._last_conv_id = conv_id
                     if chunk.finish_reason == "stop":
                         self._last_successful_send_at = time.time()
@@ -737,7 +805,7 @@ class APIServer:
                             "object": "chat.completion.chunk",
                             "created": created,
                             "model": model,
-                            "conversation_id": conv_id,
+                            **({"conversation_id": conv_id} if conv_id is not None else {}),
                             "choices": [
                                 {"index": 0, "delta": {}, "finish_reason": chunk.finish_reason}
                             ],

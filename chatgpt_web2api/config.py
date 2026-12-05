@@ -312,6 +312,16 @@ class Config:
 
     def _apply_env(self) -> None:
         _env = os.environ.get
+        # Keep Chromium's native HTTP cache and standard cache-control semantics.
+        # Zero/absent means browser-managed size, not "cache all responses".
+        if v := _env("W2A_DISK_CACHE_MB"):
+            mb = int(v)
+            if not 0 <= mb <= 2048:
+                raise ValueError("W2A_DISK_CACHE_MB must be between 0 and 2048")
+            if mb:
+                self.chrome.extra_args.append(f"--disk-cache-size={mb * 1024 * 1024}")
+        if _as_bool(_env("W2A_CHROME_NO_SANDBOX")):
+            self.chrome.extra_args.append("--no-sandbox")
         if v := _env("W2A_CHROME_PATH"):
             self.chrome.chrome_path = v
         if v := _env("W2A_USER_DATA_DIR"):

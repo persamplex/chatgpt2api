@@ -360,6 +360,7 @@ class CompletionDetector:
         from .turn_dom import probe
         self.completed_path = None
         pinned = None
+        pinned_dom_anchor = None
         emitted = ""
         previous_state = None
         next_lookup = time.monotonic() + 2
@@ -386,14 +387,25 @@ class CompletionDetector:
                 raise RateLimitError.from_text(scanned_text)
 
             if dom_baseline is not None:
-                snapshot = json.loads(await d._js_strict(probe(dom_baseline, prompt, pinned)))
+                try:
+                    snapshot = json.loads(await d._js_strict(probe(dom_baseline, prompt, pinned, getattr(turn_anchor, "captured_user_message_id", None), pinned_dom_anchor)))
+                except (CDPJSError, json.JSONDecodeError):
+                    await asyncio.sleep(0.35)
+                    continue
                 if snapshot.get("error"):
                     raise RuntimeError(snapshot["error"])
                 if snapshot.get("key"):
                     if pinned is None:
                         logger.info("New keyed turn matched submitted prompt")
                         pinned = snapshot["key"]
-                    if "/c/" in snapshot["path"]:
+                    # Never replace an established prompt anchor with a new one.
+                    observed_anchor=snapshot.get("anchor")
+                    if observed_anchor and pinned_dom_anchor is None:
+                        pinned_dom_anchor=observed_anchor
+                    elif observed_anchor and observed_anchor!=pinned_dom_anchor:
+                        raise RuntimeError("Rendered prompt identity changed")
+                    if snapshot["path"] != dom_baseline["path"]:
+                        logger.info("Verified keyed turn survived route transition")
                         dom_baseline["path"] = snapshot["path"]
                     state = snapshot["state"]
                     if state != previous_state:

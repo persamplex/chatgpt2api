@@ -9,3 +9,11 @@ dist/
 config.json
 cookies.json
 chrome-profile/
+
+# Local runtime configuration and browser data
+.env
+.env.*
+api.env
+data/
+preserved-draft-*.json
+*.pre-public

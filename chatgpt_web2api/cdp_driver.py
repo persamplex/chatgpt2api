@@ -21,6 +21,7 @@ import urllib.request
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, replace
 
+from .selectors import visible_editor
 from .breakers import BreakerKind, BreakerRegistry
 from .diagnostics import diagnose
 from .lock_resolver import OwnedTabRequiredError
@@ -348,6 +349,7 @@ class CDPDriver:
         breakers: BreakerRegistry | None = None,
         *,
         parallel_tabs: bool = False,
+        existing_target: str | None = None,
     ) -> None:
         self.port = cdp_port
         # PR4/5: when True, owned-tab creation is mandatory (no shared-tab
@@ -402,7 +404,8 @@ class CDPDriver:
         # Chrome's launch tab) never closes a tab it didn't open — preventing
         # tab accumulation across service restarts while preserving the user's
         # open tabs on clean shutdown.
-        self._target_id: str | None = None
+        self._target_id: str | None = existing_target
+        self._existing_target = existing_target
         self._owns_target: bool = False
         # Phase 4 PR2: optional circuit-breaker registry. When set, failure
         # sites record/trip their kind and success sites clear failures /
@@ -511,6 +514,8 @@ class CDPDriver:
             ws_url = self._find_owned_tab_ws()
             if ws_url:
                 logger.info("Reusing tab: %s", self._target_id)
+        if not ws_url and self._existing_target:
+            raise RuntimeError("The browser tab selected at sign-in is unavailable")
         if not ws_url and self.tab_mode == "adopt":
             # Single-process compat: try to adopt an existing chatgpt.com tab.
             ws_url = self._adopt_existing_chatgpt_tab()
@@ -870,33 +875,11 @@ class CDPDriver:
         return target["webSocketDebuggerUrl"]
 
     async def _browser_cdp(self, method: str, params: dict = None, timeout: float = 10) -> dict:
-        """Send a browser-domain CDP command via a short-lived browser WS.
-
-        Used for Target.createTarget and Target.closeTarget. Opens a fresh
-        connection to the browser-level endpoint (/devtools/browser/...),
-        sends one command, awaits the response, closes. Does NOT use the
-        page-level _cdp/_reader_loop machinery — those are for the persistent
-        page WS only.
-        """
-        version = json.loads(
-            urllib.request.urlopen(
-                urllib.request.Request(f"http://127.0.0.1:{self.port}/json/version"),
-                timeout=5,
-            ).read()
-        )
-        browser_ws_url = version["webSocketDebuggerUrl"]
-        mid = self._msg_id + 100000  # offset to avoid collision with page-level ids
-        async with websockets.connect(browser_ws_url, max_size=10 * 1024 * 1024) as bws:
-            await bws.send(json.dumps({"id": mid, "method": method, "params": params or {}}))
-            deadline = time.monotonic() + timeout
-            while time.monotonic() < deadline:
-                raw = await asyncio.wait_for(
-                    bws.recv(), timeout=max(1, deadline - time.monotonic())
-                )
-                resp = json.loads(raw)
-                if resp.get("id") == mid:
-                    return resp
-            raise TimeoutError(f"Browser CDP timeout: {method}")
+        """Reuse the local browser websocket; never replay an uncertain command."""
+        from .browser_cdp_connection import BrowserCDPConnection
+        if not hasattr(self, "_browser_connection"):
+            self._browser_connection = BrowserCDPConnection(self.port)
+        return await self._browser_connection.command(method, params, timeout)
 
     async def _create_owned_tab(self) -> str:
         """Create a new chatgpt.com tab and return its page WS URL.
@@ -1209,13 +1192,22 @@ class CDPDriver:
 
     # ── Navigation ────────────────────────────────────────────
 
-    async def navigate_new_chat(self, gizmo_id: str = None, *, temporary: bool = False) -> None:
+    async def navigate_new_chat(self, gizmo_id: str = None, *, temporary: bool = False, force_full: bool = False) -> None:
         """Navigate to a fresh chat. Optionally scope to a project gizmo."""
+        import os
+        if not force_full and not gizmo_id and os.getenv("W2A_SPA_NAVIGATION", "1") == "1":
+            from .spa_navigation import navigate_fresh
+            if await navigate_fresh(self, temporary):
+                return
+            logger.info("SPA fresh navigation did not verify; using full navigation")
         if temporary:
             url = "https://chatgpt.com/?temporary-chat=true"
         elif gizmo_id:
             url = f"https://chatgpt.com/g/{gizmo_id}/project"
         else:
+            if self._existing_target and await self._blank_chat_ready():
+                self._current_conv_id = None
+                return
             # The bare ``chatgpt.com/`` home shell renders only the hidden
             # fallback textarea (``name=prompt-textarea``, no id, not visible),
             # so neither COMPOSER_SELECTOR nor COMPOSER_FALLBACK_SELECTOR matches
@@ -1224,44 +1216,97 @@ class CDPDriver:
             # ProseMirror composer reliably. Verified live: bare home → no
             # composer after 20s; ``?model=auto`` → composer present.
             url = "https://chatgpt.com/?model=auto"
+        if gizmo_id and not temporary:
+            logger.info("Navigate: %s", url)
+            await self._cdp("Page.navigate", {"url": url})
+            await asyncio.sleep(2)
+
+            # Wait for the composer. The new composer is a contenteditable
+            # ProseMirror div (#prompt-textarea is now a hidden fallback);
+            # COMPOSER_SELECTOR matches the real textbox, with the legacy
+            # textarea as a last resort for older deployments.
+            for _ in range(30):
+                result = await self._js(
+                    "(function() {"
+                    "  return JSON.stringify({"
+                    f"    ready: !!{visible_editor(json.dumps(COMPOSER_SELECTOR))} || !!{visible_editor(json.dumps(COMPOSER_FALLBACK_SELECTOR))},"
+                    "    url: location.href"
+                    "  });"
+                    "})()"
+                )
+                try:
+                    state = json.loads(result)
+                    if state.get("ready"):
+                        actual_url = state.get("url", "")
+                        # #14: verify we actually landed on chatgpt.com, not an
+                        # error/recovery page that happens to have a textarea.
+                        if "chatgpt.com" not in actual_url:
+                            raise RuntimeError(f"Navigation landed on unexpected URL: {actual_url}")
+                        logger.info("Page ready: %s", actual_url)
+                        break
+                except (json.JSONDecodeError, TypeError):
+                    pass
+                await asyncio.sleep(0.5)
+
+            else:
+                raise RuntimeError("Timed out waiting for the chat composer")
+            if temporary and not await self.on_temporary_page():
+                raise RuntimeError("Temporary chat URL could not be confirmed")
+            # Settle time for sentinel init
+            await asyncio.sleep(2)
+            self._current_conv_id = None
+            return
+        from .dom_wait import wait_dom
+        from urllib.parse import urlsplit, parse_qs
+
         logger.info("Navigate: %s", url)
-        await self._cdp("Page.navigate", {"url": url})
-        await asyncio.sleep(2)
-
-        # Wait for the composer. The new composer is a contenteditable
-        # ProseMirror div (#prompt-textarea is now a hidden fallback);
-        # COMPOSER_SELECTOR matches the real textbox, with the legacy
-        # textarea as a last resort for older deployments.
-        for _ in range(30):
-            result = await self._js(
-                "(function() {"
-                "  return JSON.stringify({"
-                f"    ready: !!document.querySelector('{COMPOSER_SELECTOR}') || !!document.querySelector('{COMPOSER_FALLBACK_SELECTOR}'),"
-                "    url: location.href"
-                "  });"
-                "})()"
-            )
-            try:
-                state = json.loads(result)
-                if state.get("ready"):
-                    actual_url = state.get("url", "")
-                    # #14: verify we actually landed on chatgpt.com, not an
-                    # error/recovery page that happens to have a textarea.
-                    if "chatgpt.com" not in actual_url:
-                        raise RuntimeError(f"Navigation landed on unexpected URL: {actual_url}")
-                    logger.info("Page ready: %s", actual_url)
-                    break
-            except (json.JSONDecodeError, TypeError):
-                pass
-            await asyncio.sleep(0.5)
-
-        else:
-            raise RuntimeError("Timed out waiting for the chat composer")
+        started = time.monotonic()
+        old_document = await self._js_strict("performance.timeOrigin")
+        nav = await self._cdp("Page.navigate", {"url": url}, _retry=False)
+        if "error" in nav or nav.get("result", {}).get("errorText"):
+            raise RuntimeError("Browser navigation failed")
+        target = urlsplit(url)
+        temporary_query = parse_qs(target.query).get("temporary-chat") == ["true"]
+        # Never accept an editor left over from the preceding document.
+        # Keep the existing origin and temporary-mode guards.
+        data = json.dumps({
+            "origin": f"{target.scheme}://{target.netloc}",
+            "path": target.path or "/",
+            "temporary": temporary_query,
+            "oldDocument": old_document,
+        })
+        predicate = (
+            "(() => {const cfg=" + data + ";"
+            "const u=new URL(location.href);"
+            "if(u.origin!==cfg.origin || u.pathname!==cfg.path || "
+            "performance.timeOrigin===cfg.oldDocument || "
+            "(u.searchParams.get('temporary-chat')==='true')!==cfg.temporary) return false;"
+            f"const editor={visible_editor(json.dumps(COMPOSER_SELECTOR + ', ' + COMPOSER_FALLBACK_SELECTOR))};"
+            "return !!editor && !editor.matches(':disabled,[aria-disabled=true],[readonly]') "
+            "&& (editor.isContentEditable || editor.tagName==='TEXTAREA') "
+            "&& !(editor.value || editor.textContent || '').trim() "
+            "&& !document.querySelector('[data-message-author-role=user]');})"
+        )
+        if not await wait_dom(self, predicate, timeout=30):
+            raise RuntimeError("Timed out waiting for a fresh chat composer")
         if temporary and not await self.on_temporary_page():
             raise RuntimeError("Temporary chat URL could not be confirmed")
-        # Settle time for sentinel init
-        await asyncio.sleep(2)
+        logger.info("Navigation ready in %.3fs", time.monotonic()-started)
         self._current_conv_id = None
+
+    async def _blank_chat_ready(self) -> bool:
+        editor = json.dumps(COMPOSER_SELECTOR + ", " + COMPOSER_FALLBACK_SELECTOR)
+        return await self._js(
+            "(function() {"
+            "  const url = new URL(location.href);"
+            f"  const editor = {visible_editor(editor)};"
+            "  return url.origin === 'https://chatgpt.com' && url.pathname === '/'"
+            "      && !url.searchParams.has('temporary-chat')"
+            "      && !!editor && !!editor.getClientRects().length"
+            "      && !(editor.value || editor.textContent || '').trim()"
+            "      && !document.querySelector('[data-message-author-role=user]');"
+            "})()"
+        ) is True
 
     async def on_temporary_page(self) -> bool:
         return await self._js_strict(
@@ -1308,94 +1353,34 @@ class CDPDriver:
         fast-fails with ``nav_displaced`` if the URL moves away from the
         target mid-poll (detects SPA redirects / access-denied states).
         """
+        from .dom_wait import wait_dom
         url = f"https://chatgpt.com/c/{conversation_id}"
         logger.info("Navigate to conversation: %s", url)
-        await self._cdp("Page.navigate", {"url": url})
-        await asyncio.sleep(3)
-
-        # P2: staged readiness probe. Evaluates all stages in one JS call
-        # (no extra round-trips). Uses _js_strict so transient JS failures
-        # are visible (logged) rather than silently burning poll iterations.
-        probe_js = (
-            "(function() {"
-            "  return JSON.stringify({"
-            "    url: location.href,"
-            "    ready_state: document.readyState,"
-            f"    app_shell: !!document.querySelector('nav') || !!document.querySelector('[class*=\"sidebar\"]'),"
-            f"    composer: !!document.querySelector('{COMPOSER_SELECTOR}') || !!document.querySelector('{COMPOSER_FALLBACK_SELECTOR}')"
-            "  });"
-            "})()"
+        started = time.monotonic()
+        old_document = await self._js_strict("performance.timeOrigin")
+        self._current_conv_id = None
+        nav = await self._cdp("Page.navigate", {"url": url}, _retry=False)
+        if "error" in nav or nav.get("result", {}).get("errorText"):
+            raise RuntimeError("Browser navigation failed")
+        target = json.dumps(conversation_id)
+        old = json.dumps(old_document)
+        editor = visible_editor(json.dumps(COMPOSER_SELECTOR + ", " + COMPOSER_FALLBACK_SELECTOR))
+        predicate = (
+            "(()=>{const u=new URL(location.href);"
+            f"const parts=u.pathname.split('/').filter(Boolean), i=parts.indexOf('c'), e={editor};"
+            f"if(u.origin!=='https://chatgpt.com'||i<0||parts[i+1]!=={target}||performance.timeOrigin==={old})return false;"
+            "return !!e && !e.matches(':disabled,[aria-disabled=true],[readonly]') "
+            "&& (e.isContentEditable||e.tagName==='TEXTAREA') "
+            "&& !(e.value||e.textContent||'').trim() "
+            "&& !!document.querySelector('[data-message-author-role=user],[data-message-author-role=assistant]') "
+            "&& !document.querySelector('[data-testid=stop-button]');})"
         )
-
-        last_probe: NavigationReadinessProbe | None = None
-        last_js_error: str | None = None
-        url_was_correct = False  # track if URL was ever correct (for displacement)
-        displacement_count = 0  # P2 review: debounce — require 2 consecutive wrong polls
-
-        for _ in range(30):
-            try:
-                result = await self._js_strict(probe_js)
-                data = json.loads(result)
-                last_js_error = None  # successful probe clears the error
-            except Exception as e:
-                # P2: log transient JS failures instead of silently swallowing.
-                # Distinguish "probe execution failed" from "stage failed" per
-                # ChatGPT review finding C.
-                last_js_error = str(e)
-                logger.debug("Navigation probe JS failed (will retry): %s", e)
-                await asyncio.sleep(0.5)
-                continue
-
-            probe = NavigationReadinessProbe(
-                url=data.get("url", ""),
-                ready_state=data.get("ready_state", ""),
-                app_shell_present=bool(data.get("app_shell")),
-                composer_present=bool(data.get("composer")),
-            )
-            last_probe = probe
-            url_correct = self._is_url_at_conversation(probe.url, conversation_id)
-
-            # P2: fast-fail on URL displacement with debounce (review finding B).
-            # If the URL was correct on a prior poll but is now wrong, the page
-            # may have navigated away (SPA redirect, access denied, conversation
-            # deleted). Require 2 CONSECUTIVE wrong-URL polls to avoid
-            # false-positive on SPA route normalization / param stripping.
-            if url_correct:
-                url_was_correct = True
-                displacement_count = 0
-            elif url_was_correct:
-                displacement_count += 1
-                if displacement_count >= 2:
-                    if self._current_conv_id == conversation_id:
-                        self._current_conv_id = None
-                    raise RuntimeError(
-                        f"Navigation to {conversation_id} displaced — URL moved "
-                        f"to {probe.url[:80]} after initially loading (nav_displaced)"
-                    )
-
-            if probe.is_ready(url_correct):
-                logger.info("Conversation ready: %s", probe.url)
-                break
-            await asyncio.sleep(0.5)
-        else:
-            # Loop exhausted without a verified landing. Clear any stale
-            # state and raise with P2 staged diagnostics.
-            if self._current_conv_id == conversation_id:
-                self._current_conv_id = None
-            if last_probe is not None:
-                url_correct = self._is_url_at_conversation(last_probe.url, conversation_id)
-                stage = last_probe.diagnostic_summary(url_correct)
-                raise RuntimeError(
-                    f"Navigation to {conversation_id} failed after 15s — "
-                    f"stage: {stage}"
-                )
-            raise RuntimeError(
-                f"Navigation to {conversation_id} failed — all probes errored "
-                f"(no readiness data obtained, last_js_error={last_js_error})"
-            )
-
-        await asyncio.sleep(1)
+        if not await wait_dom(self, predicate, timeout=30):
+            raise RuntimeError("Requested conversation or its editable composer not confirmed")
+        if not self._is_url_at_conversation(await self._js_strict("location.href"), conversation_id):
+            raise RuntimeError("Requested conversation displaced")
         self._current_conv_id = conversation_id
+        logger.info("Conversation ready in %.3fs (no full-load wait)",time.monotonic()-started)
 
     @staticmethod
     def _is_url_at_conversation(url: str, conversation_id: str) -> bool:
@@ -1749,9 +1734,16 @@ class CDPDriver:
         self._assert_owned_tab_required()
         # A1: count existing assistants BEFORE sending (fail-closed baseline).
         from .turn_dom import BASELINE
-        dom_baseline = json.loads(await self._js_strict(BASELINE))
+        # Capture route, turn keys and both counts in one atomic read.
+        combined = "JSON.stringify({...JSON.parse("+BASELINE+"), assistantCount:document.querySelectorAll('[data-message-author-role=assistant]').length,userCount:document.querySelectorAll('[data-message-author-role=user]').length})"
+        dom_baseline = json.loads(await self._js_strict(combined))
         logger.info("Baseline captured: %d keyed turns", len(dom_baseline["keys"]))
-        initial_count = await self._read_assistant_count_baseline()
+        initial_count = dom_baseline.pop("assistantCount", None)
+        user_count = dom_baseline.pop("userCount", None)
+        if type(initial_count) is int and initial_count >= 0 and type(user_count) is int and user_count >= 0:
+            self._pre_send_user_count = user_count
+        else:
+            initial_count = await self._read_assistant_count_baseline()
 
         # A2 Step 2: identity-listener health check.
         capture_scope = None
@@ -2110,7 +2102,7 @@ class CDPDriver:
             result = await self._js(
                 "(function() {"
                 "  return JSON.stringify({"
-                f"    ready: !!document.querySelector('{COMPOSER_SELECTOR}') || !!document.querySelector('{COMPOSER_FALLBACK_SELECTOR}'),"
+                f"    ready: !!{visible_editor(json.dumps(COMPOSER_SELECTOR))} || !!{visible_editor(json.dumps(COMPOSER_FALLBACK_SELECTOR))},"
                 "    url: location.href"
                 "  });"
                 "})()",
@@ -2197,6 +2189,8 @@ class CDPDriver:
             logger.info("Leaving adopted tab open: %s", self._target_id)
         self._target_id = None
         self._owns_target = False
+        if hasattr(self, "_browser_connection"):
+            await self._browser_connection.close()
         logger.info("CDP driver closed")
 
     async def recover_auth(self) -> bool:

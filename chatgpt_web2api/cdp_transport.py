@@ -46,6 +46,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +62,7 @@ class CDPTransport:
 
     def __init__(self, driver) -> None:
         self._driver = driver
+        self._timed = {}
 
     # ── CDP primitives ────────────────────────────────────────
 
@@ -85,9 +87,13 @@ class CDPTransport:
         On ConnectionClosed, fails all pending futures so callers don't hang.
         """
         d = self._driver
+        frames = 0
         try:
             while True:
                 raw = await d._ws.recv()
+                frames += 1
+                if frames % 64 == 0:
+                    await asyncio.sleep(0)
                 try:
                     msg = json.loads(raw)
                 except (json.JSONDecodeError, TypeError):
@@ -113,6 +119,8 @@ class CDPTransport:
                         elif logger.isEnabledFor(logging.DEBUG):
                             logger.debug("CDP event: %s", method)
                     continue
+                if mid in self._timed:
+                    self._timed[mid]["resolved"] = time.monotonic_ns()
                 fut = d._pending.pop(mid, None)
                 if fut and not fut.done():
                     fut.set_result(msg)
@@ -152,20 +160,37 @@ class CDPTransport:
         mid = d._msg_id
         fut: asyncio.Future = asyncio.get_event_loop().create_future()
         d._pending[mid] = fut
+        timed=method=="Runtime.evaluate" and isinstance(params,dict) and str(params.get("expression","")).startswith("/*w2a-v10-timing*/")
+        stats={"start":time.monotonic_ns()} if timed else None
+        if timed:self._timed[mid]=stats
         try:
             await d._ws.send(json.dumps({"id": mid, "method": method, "params": params or {}}))
-        except Exception as e:
+            if timed:stats["sent"]=time.monotonic_ns()
+        except BaseException as e:
+            self._timed.pop(mid,None)
             d._pending.pop(mid, None)
+            if not isinstance(e,Exception):raise
             if _retry and self._should_reconnect(e):
                 logger.warning("CDP send failed (%s); reconnecting and retrying once", e)
                 await d.reconnect()
                 return await self._cdp(method, params, timeout, _retry=False)
             raise
         try:
-            return await asyncio.wait_for(fut, timeout)
+            result=await asyncio.wait_for(fut, timeout)
+            if timed and "resolved" in stats:
+                end=time.monotonic_ns()
+                logger.info("V10 CDP timing %s",json.dumps({
+                    "ws_send_ms":round((stats["sent"]-stats["start"])/1e6,3),
+                    "send_to_resolve_ms":round((stats["resolved"]-stats["sent"])/1e6,3),
+                    "caller_resume_ms":round((end-stats["resolved"])/1e6,3)}))
+            return result
         except TimeoutError:
+            raise TimeoutError(f"CDP timeout: {method}") from None
+        finally:
+            self._timed.pop(mid,None)
             d._pending.pop(mid, None)
-            raise TimeoutError(f"CDP timeout: {method}")
+            if not fut.done():
+                fut.cancel()
 
     @staticmethod
     def _should_reconnect(exc: Exception) -> bool:
