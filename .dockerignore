@@ -1,0 +1,7 @@
+**
+!Dockerfile
+!pyproject.toml
+!README.md
+!chatgpt_web2api
+!chatgpt_web2api/**
+**/__pycache__

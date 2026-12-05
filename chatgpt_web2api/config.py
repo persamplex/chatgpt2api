@@ -64,6 +64,7 @@ class ServerConfig:
     host: str = "127.0.0.1"
     api_keys: list[str] = field(default_factory=list)
     request_timeout: int = 120
+    require_api_key: bool = False
 
 
 @dataclass
@@ -311,6 +312,8 @@ class Config:
 
     def _apply_env(self) -> None:
         _env = os.environ.get
+        if _as_bool(_env("W2A_CHROME_NO_SANDBOX")):
+            self.chrome.extra_args.append("--no-sandbox")
         if v := _env("W2A_CHROME_PATH"):
             self.chrome.chrome_path = v
         if v := _env("W2A_USER_DATA_DIR"):
@@ -323,6 +326,8 @@ class Config:
             self.server.host = v
         if v := _env("W2A_API_KEYS"):
             self.server.api_keys = [k.strip() for k in v.split(",") if k.strip()]
+        if v := _env("W2A_REQUIRE_API_KEY"):
+            self.server.require_api_key = _as_bool(v)
         if v := _env("W2A_DEFAULT_MODEL"):
             self.chatgpt.default_model = v
         if v := _env("W2A_TAB_MODE"):

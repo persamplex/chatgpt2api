@@ -42,6 +42,8 @@ class Service:
         """Start the full system."""
         cfg = self._config
 
+        self._check_bind_safety(cfg)
+
         # Enable reactive diagnostics capture if the operator opted in.
         # Off by default; only writes artifacts when W2A_DIAGNOSE=1.
         from .diagnostics import apply_env_enablement
@@ -79,6 +81,9 @@ class Service:
             # Parallel-mode fail-closed must propagate, not become a login wait.
             raise
         except Exception as e:
+            if cfg.chrome.headless and cfg.server.require_api_key:
+                logger.error("Headless startup failed. Check CDP and the signed-in Chrome profile; see deploy/README.md.")
+                raise
             logger.info("Auth failed: %s — waiting for login", e)
             # Not logged in — wait for user to complete login
             await self._wait_for_login()
@@ -152,7 +157,6 @@ class Service:
         from aiohttp import web
 
         cfg = self._config
-        self._check_bind_safety(cfg)  # fail-fast before binding
 
         runner = web.AppRunner(self._server.app)
         await runner.setup()
@@ -183,6 +187,8 @@ class Service:
         host = (cfg.server.host or "127.0.0.1").lower()
         loopback = host in ("127.0.0.1", "::1", "localhost")
         has_keys = bool(cfg.server.api_keys)
+        if cfg.server.require_api_key and not any(key.strip() for key in cfg.server.api_keys):
+            raise RuntimeError("W2A_REQUIRE_API_KEY requires a non-empty W2A_API_KEYS value")
         allow_unauth_remote = os.environ.get("W2A_ALLOW_UNAUTH_REMOTE", "").strip() == "1"
 
         if loopback and not has_keys:
