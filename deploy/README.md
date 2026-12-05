@@ -1,87 +1,45 @@
 # اجرای ChatGPT-Web2API روی VPS لینوکس
 
-این سرویس با Python 3.12 به بالا و Chrome یا Chromium روی سرور اجرا می‌شود. systemd آن را بعد از بوت بالا می‌آورد و در صورت خروج با خطا دوباره اجرا می‌کند. پروفایل مرورگر در `/var/lib/chatgpt-web2api/chrome-profile` می‌ماند. API روی `127.0.0.1:8080` و CDP روی loopback سرور است.
-
-هر کلید API به **همان حساب و نشست مرورگر** دسترسی می‌دهد. درخواست‌ها ممکن است زمینهٔ گفتگو را با درخواست قبلی به اشتراک بگذارند، و مسیر پروژه‌ها به پروژه‌های همان حساب دسترسی دارد. کلید را فقط به ایجنت‌های مورد اعتماد بدهید.
-
-## نصب روی Ubuntu 24.04
-
-Python و ابزارهای لازم را نصب کنید. Chrome را از بستهٔ رسمی Google برای Ubuntu amd64 نصب کنید یا اگر مرورگر سازگار دیگری نصب دارید، مسیرش را با `W2A_CHROME_PATH` تنظیم کنید. در مثال‌ها مسیر مرورگر `/usr/bin/google-chrome` است.
+روی Ubuntu 24.04 یا Debian 13 با systemd، داخل پوشهٔ ریپو یک دستور اجرا کنید.
 
 ```bash
-sudo apt update
-sudo apt install git python3 python3-venv openssl xauth curl
-git clone https://github.com/persamplex/chatgpt2api.git
-cd chatgpt2api
-sudo useradd --system --user-group --home-dir /var/lib/chatgpt-web2api \
-  --shell /usr/sbin/nologin chatgpt-web2api
-sudo install -d -o chatgpt-web2api -g chatgpt-web2api -m 0700 /var/lib/chatgpt-web2api
-sudo install -d -m 0755 /opt/chatgpt-web2api
-sudo python3 -m venv /opt/chatgpt-web2api/venv
-sudo /opt/chatgpt-web2api/venv/bin/python -m pip install .
-sudo install -m 0644 deploy/chatgpt-web2api.service /etc/systemd/system/
-sudo install -m 0600 deploy/chatgpt-web2api.env.example /etc/chatgpt-web2api.env
-openssl rand -hex 32
-sudoedit /etc/chatgpt-web2api.env
-sudo systemctl daemon-reload
+sudo python3 deploy/install.py
 ```
 
-خروجی OpenSSL را روبه‌روی `W2A_API_KEYS=` قرار دهید. نمونهٔ env را فقط برای نصب اولیه کپی کنید تا کلید قبلی در زمان به‌روزرسانی جایگزین نشود.
+نصب‌کننده وابستگی‌ها، Chrome یا Chromium، بستهٔ Python و سرویس systemd را نصب می‌کند. در نصب اول کلید API تصادفی می‌سازد و دستور تونل SSH، لینک ورود و رمز موقت پنجرهٔ مرورگر را چاپ می‌کند. نصب خودکار Google Chrome روی Ubuntu به amd64 نیاز دارد.
 
-## ورود اولیه به Chrome
+## ورود و استفاده
 
-روی کامپیوتر خودتان X server را فعال کنید. در Linux معمولاً X11 یا Xwayland در دسترس است. در صورت استفاده از macOS یا Windows، به X server محلی نیاز دارید. در SSH سرور باید X11 forwarding فعال باشد.
+1. دستور SSH چاپ‌شده را روی دستگاهی اجرا کنید که می‌خواهید از آن وارد شوید ، در صورت نیاز `SERVER` را با IP سرور عوض کنید و پنجرهٔ ترمینال را باز نگه دارید.
+2. لینک چاپ‌شده (`http://127.0.0.1:6080/vnc.html?autoconnect=1&resize=scale`) را باز کنید و رمز موقت VNC را وارد کنید. پنجرهٔ واقعی Chrome سرور با صفحهٔ ChatGPT باز می‌شود. مراحل ورود و تأیید حساب را همان‌جا انجام دهید.
+3. بعد از تشخیص ورود، Chrome پروفایل را ذخیره می‌کند، پنجرهٔ ورود بسته می‌شود و systemd سرویس API را بالا می‌آورد. نشانی پایهٔ ایجنت از طریق همان تونل `http://127.0.0.1:8080/v1` است. کلید را روی سرور از `sudo cat /etc/chatgpt-web2api.env` بخوانید و به‌صورت Bearer بفرستید.
 
-از پوشهٔ محلی خودتان با `ssh -Y admin@SERVER` وصل شوید. روی سرور دستورهای زیر را اجرا کنید. اگر مرورگر شما مسیر دیگری دارد، همان مسیر را در این مرحله و در env سرویس استفاده کنید.
+اگر پورت محلی 8080 یا 6080 اشغال است، عدد اول همان نگاشت `-L` را در دستور SSH عوض کنید و در URL محلی هم از عدد جدید استفاده کنید. روی خود VPS، API روی `127.0.0.1:8080` است. پورت‌های Chrome، VNC و API را روی فایروال عمومی باز نکنید.
 
-```bash
-sudo systemctl stop chatgpt-web2api
-test -n "$DISPLAY"
-xauth nlist "$DISPLAY" | sudo -u chatgpt-web2api -H xauth nmerge -
-sudo -u chatgpt-web2api -H env DISPLAY="$DISPLAY" /usr/bin/google-chrome \
-  --user-data-dir=/var/lib/chatgpt-web2api/chrome-profile \
-  https://chatgpt.com
-```
-
-در پنجرهٔ Chrome وارد حساب شوید، مطمئن شوید ChatGPT باز می‌شود و مرورگر را کامل ببندید. اگر نشست حساب منقضی شد همین مرحله را تکرار کنید. از یک حساب سیستمی اختصاصی و پروفایل مجزا استفاده کنید.
-
-```bash
-sudo systemctl enable --now chatgpt-web2api
-sudo journalctl -u chatgpt-web2api -n 50 --no-pager
-```
-
-## اتصال ایجنت
-
-روی همان VPS، نشانی پایه `http://127.0.0.1:8080/v1` است. برای ایجنت روی دستگاه دیگر، روی دستگاه ایجنت این تونل را باز نگه دارید.
-
-```bash
-ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:18080:127.0.0.1:8080 admin@SERVER
-```
-
-روی دستگاه ایجنت، نشانی پایه `http://127.0.0.1:18080/v1` و کلید همان `W2A_API_KEYS` است. این پیکربندی فقط هدر `Authorization: Bearer …` را می‌پذیرد. پورت‌های 8080 و 9222 را روی فایروال عمومی باز نکنید.
-
-نمونهٔ تست از طریق تونل در Bash
+نمونه از همان دستگاهی که تونل روی آن باز است
 
 ```bash
 read -rsp 'API key: ' WEB2API_KEY
 echo
-curl -fsS -H "Authorization: Bearer $WEB2API_KEY" http://127.0.0.1:18080/health
-curl -fsS -H "Authorization: Bearer $WEB2API_KEY" http://127.0.0.1:18080/v1/models
-curl -fsS --max-time 120 http://127.0.0.1:18080/v1/chat/completions \
+curl -fsS -H "Authorization: Bearer $WEB2API_KEY" http://127.0.0.1:8080/v1/models
+curl -fsS --max-time 120 http://127.0.0.1:8080/v1/chat/completions \
   -H "Authorization: Bearer $WEB2API_KEY" -H 'Content-Type: application/json' \
   -d '{"model":"auto","messages":[{"role":"user","content":"What is 8+7?"}]}'
 unset WEB2API_KEY
 ```
 
-قبل از اولین پاسخ موفق، `/health` ممکن است `starting` برگرداند. برای بررسی اتصال مرورگر، `chrome_running` و `cdp_connected` را هم ببینید.
+همهٔ کلیدها به همان حساب و نشست مرورگر دسترسی دارند. درخواست‌های پشت‌سرهم ممکن است زمینهٔ گفتگو را با درخواست قبلی به اشتراک بگذارند. کلید را فقط به ایجنت‌های مورد اعتماد بدهید.
 
-## به‌روزرسانی
+## ورود دوباره و به‌روزرسانی
 
-از پوشهٔ ریپو، بعد از checkout نسخهٔ مورد نظر
+اگر زمان ۱۵ دقیقه‌ای ورود تمام شد یا نشست ChatGPT منقضی شد، از همان پوشه اجرا کنید.
 
 ```bash
-sudo /opt/chatgpt-web2api/venv/bin/python -m pip install --upgrade .
-sudo install -m 0644 deploy/chatgpt-web2api.service /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl restart chatgpt-web2api
+sudo python3 deploy/install.py --login
+```
+
+در مدت ورود دوباره، API متوقف است. بعد از ورود موفق خودکار بالا می‌آید. برای به‌روزرسانی، نسخهٔ مورد نظر را checkout کنید و دستور نصب را دوباره اجرا کنید. پروفایل در `/var/lib/chatgpt-web2api/chrome-profile` و کلید در فایل تنظیمات موجود باقی می‌مانند.
+
+```bash
+sudo journalctl -u chatgpt-web2api-login -u chatgpt-web2api -n 50 --no-pager
 ```
