@@ -15,7 +15,7 @@ from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed, WebSocketException
 
 from .config import Config
-from .selectors import selectors
+from .selectors import selectors, visible_editor
 
 LOGIN_TIMEOUT = 900
 VNC_PORT = 5908
@@ -48,7 +48,7 @@ async def session_target(http, port, *, require_composer=False):
     if require_composer:
         editor = ", ".join(selectors()["composer"].values())
         expression = SESSION_CHECK.replace(
-            '    const response', f'    if (!document.querySelector({json.dumps(editor)})) return false;\n    const response',
+            '    const response', f'    if (!{visible_editor(json.dumps(editor))}) return false;\n    const response',
         )
     async with http.get(f"http://127.0.0.1:{port}/json/list") as response:
         pages = await response.json(content_type=None)

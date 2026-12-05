@@ -25,3 +25,25 @@ class ProbeTest(unittest.TestCase):
             out = subprocess.check_output([chrome, "--headless", "--disable-gpu",
                 "--user-data-dir="+tmp+"/profile", "--dump-dom", page.as_uri()],timeout=30)
             self.assertIn(b"<title>PASS</title>", out)
+
+    def test_selects_visible_editor_when_hidden_editor_matches_first(self):
+        chrome = os.getenv("CHROME_PATH")
+        if not chrome:
+            self.skipTest("Set CHROME_PATH")
+        from chatgpt_web2api.selectors import visible_editor
+
+        locator = visible_editor(json.dumps('[role="textbox"]'))
+        with tempfile.TemporaryDirectory() as tmp:
+            page = Path(tmp, "editors.html")
+            page.write_text(
+                '<div hidden><div role="textbox" id="hidden">First</div></div>'
+                '<div role="textbox" id="visible">Second</div>'
+                f"<script>document.title = {locator}?.id;</script>",
+                encoding="utf-8",
+            )
+            out = subprocess.check_output(
+                [chrome, "--headless", "--disable-gpu",
+                 "--user-data-dir=" + tmp + "/profile", "--dump-dom", page.as_uri()],
+                timeout=30,
+            )
+        self.assertIn(b"<title>visible</title>", out)

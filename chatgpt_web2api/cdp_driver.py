@@ -21,6 +21,7 @@ import urllib.request
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, replace
 
+from .selectors import visible_editor
 from .breakers import BreakerKind, BreakerRegistry
 from .diagnostics import diagnose
 from .lock_resolver import OwnedTabRequiredError
@@ -1243,7 +1244,7 @@ class CDPDriver:
             result = await self._js(
                 "(function() {"
                 "  return JSON.stringify({"
-                f"    ready: !!document.querySelector({json.dumps(COMPOSER_SELECTOR)}) || !!document.querySelector({json.dumps(COMPOSER_FALLBACK_SELECTOR)}),"
+                f"    ready: !!{visible_editor(json.dumps(COMPOSER_SELECTOR))} || !!{visible_editor(json.dumps(COMPOSER_FALLBACK_SELECTOR))},"
                 "    url: location.href"
                 "  });"
                 "})()"
@@ -1275,7 +1276,7 @@ class CDPDriver:
         return await self._js(
             "(function() {"
             "  const url = new URL(location.href);"
-            f"  const editor = document.querySelector({editor});"
+            f"  const editor = {visible_editor(editor)};"
             "  return url.origin === 'https://chatgpt.com' && url.pathname === '/'"
             "      && !url.searchParams.has('temporary-chat')"
             "      && !!editor && !!editor.getClientRects().length"
@@ -2131,7 +2132,7 @@ class CDPDriver:
             result = await self._js(
                 "(function() {"
                 "  return JSON.stringify({"
-                f"    ready: !!document.querySelector({json.dumps(COMPOSER_SELECTOR)}) || !!document.querySelector({json.dumps(COMPOSER_FALLBACK_SELECTOR)}),"
+                f"    ready: !!{visible_editor(json.dumps(COMPOSER_SELECTOR))} || !!{visible_editor(json.dumps(COMPOSER_FALLBACK_SELECTOR))},"
                 "    url: location.href"
                 "  });"
                 "})()",

@@ -42,3 +42,11 @@ def selectors():
     path = os.getenv("W2A_SELECTORS_FILE")
     overrides = load_overrides(path) if path else {}
     return {group: defaults | overrides.get(group, {}) for group, defaults in DEFAULTS.items()}
+
+
+def visible_editor(selector_expression):
+    """Build a JS expression that resolves the visible composer match."""
+    return (
+        f"Array.from(document.querySelectorAll({selector_expression})).find("
+        "el => el.getClientRects().length && getComputedStyle(el).visibility === 'visible')"
+    )

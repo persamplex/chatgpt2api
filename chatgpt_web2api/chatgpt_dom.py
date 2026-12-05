@@ -56,7 +56,7 @@ import time
 import unicodedata
 
 from .breakers import BreakerKind
-from .selectors import selectors
+from .selectors import selectors, visible_editor
 
 logger = logging.getLogger(__name__)
 
@@ -112,8 +112,8 @@ class ChatGPTDom:
             result = await d._js(
                 "(function(){"
                 f"  return JSON.stringify({{"
-                f"    ready: !!document.querySelector({json.dumps(COMPOSER_SELECTOR)})"
-                f"         || !!document.querySelector({json.dumps(COMPOSER_FALLBACK_SELECTOR)})"
+                f"    ready: !!{visible_editor(json.dumps(COMPOSER_SELECTOR))}"
+                f"         || !!{visible_editor(json.dumps(COMPOSER_FALLBACK_SELECTOR))}"
                 "  });"  # {{ opens the object literal; a single } closes it
                 "})()"
             )
@@ -181,9 +181,9 @@ class ChatGPTDom:
         # 'no composer') so the verify step reads the right element.
         focus_result = await d._js(
             "(function() {"
-            f"  var el = document.querySelector({json.dumps(COMPOSER_SELECTOR)});"
+            f"  var el = {visible_editor(json.dumps(COMPOSER_SELECTOR))};"
             "  if (el) { el.focus(); return 'composer'; }"
-            f"  var fb = document.querySelector({json.dumps(COMPOSER_FALLBACK_SELECTOR)});"
+            f"  var fb = {visible_editor(json.dumps(COMPOSER_FALLBACK_SELECTOR))};"
             "  if (fb) { fb.focus(); return 'fallback'; }"
             "  return 'no composer';"
             "})()"
@@ -267,7 +267,7 @@ class ChatGPTDom:
         d = self._driver
         selector = COMPOSER_SELECTOR if focused_target == "composer" else COMPOSER_FALLBACK_SELECTOR
         probe = """(() => {
-            const editor = document.querySelector(__D.selector);
+            const editor = __EDITOR__;
             if (!editor || editor !== document.activeElement) return 'unfocused';
             const form = editor.closest('form');
             const attachment = form && [...form.querySelectorAll(
@@ -278,6 +278,7 @@ class ChatGPTDom:
             if (attachment) return 'attachment';
             return (editor.value || editor.textContent || '').trim() ? 'text' : 'empty';
         })()"""
+        probe = probe.replace("__EDITOR__", visible_editor("__D.selector"))
         data = {"selector": selector}
         if await d._js_with_data_strict(probe, data) not in {"text", "empty"}:
             raise SendReadinessError("Composer is unfocused or contains an existing attachment")
@@ -345,7 +346,7 @@ class ChatGPTDom:
                         len(text))
             inserted = await d._js_with_data_strict(
                 """(() => {
-                    const el = document.querySelector(__D.selector);
+                    const el = __EDITOR__;
                     if (!el || el !== document.activeElement || !el.isContentEditable)
                         return false;
                     const selection = window.getSelection();
@@ -355,7 +356,7 @@ class ChatGPTDom:
                     selection.removeAllRanges();
                     selection.addRange(range);
                     return document.execCommand('insertText', false, __D.text);
-                })()""",
+                })()""".replace("__EDITOR__", visible_editor("__D.selector")),
                 {"selector": selector, "text": text.replace("\r\n", "\n").replace("\r", "\n")},
                 timeout=60,
             )
@@ -372,7 +373,7 @@ class ChatGPTDom:
                 end -= 1
             if len(text) > chunk_size:
                 focused = await d._js_strict(
-                    f"document.querySelector({json.dumps(selector)}) === document.activeElement")
+                    f"{visible_editor(json.dumps(selector))} === document.activeElement")
                 if focused not in (True, "true"):
                     raise SendReadinessError(f"Composer lost focus after {offset} characters")
             result = await d._cdp("Input.insertText", {"text": text[offset:end]},
@@ -434,7 +435,7 @@ class ChatGPTDom:
         try:
             actual = await d._js_strict(
                 "(function(){"
-                f"  var el = document.querySelector({json.dumps(selector)});"
+                f"  var el = {visible_editor(json.dumps(selector))};"
                 "  if (!el) return null;"
                 "  if (el.tagName === 'TEXTAREA') return el.value;"
                 # Recursive DOM extractor: walks all descendant nodes,
@@ -514,7 +515,7 @@ class ChatGPTDom:
 
         d = self._driver
         probe = """(() => {
-            const editor = document.querySelector(__D.editor);
+            const editor = __EDITOR__;
             if (!editor) return JSON.stringify({status: 'composer missing'});
             const form = editor.closest('form');
             const groups = [
@@ -536,6 +537,7 @@ class ChatGPTDom:
             }
             return JSON.stringify({status: 'send button absent, disabled, or covered'});
         })()"""
+        probe = probe.replace("__EDITOR__", visible_editor("__D.editor"))
         locator_data = {
             "editor": COMPOSER_SELECTOR + ", " + COMPOSER_FALLBACK_SELECTOR,
             "testId": SEND_BUTTON_FALLBACK_SELECTOR,
@@ -648,8 +650,8 @@ class ChatGPTDom:
         try:
             snapshot = await d._js_strict(
                 "(function(){"
-                "  var composer = document.querySelector(" + json.dumps(COMPOSER_SELECTOR) + ")"
-                "       || document.querySelector(" + json.dumps(COMPOSER_FALLBACK_SELECTOR) + ");"
+                f"  var composer = {visible_editor(json.dumps(COMPOSER_SELECTOR))}"
+                f"       || {visible_editor(json.dumps(COMPOSER_FALLBACK_SELECTOR))};"
                 "  var sendCandidates = document.querySelectorAll('button[type=\"submit\"], button[aria-label*=\"Send\" i], button[data-testid=\"send-button\"]');"
                 "  var enabledSend = Array.prototype.filter.call(sendCandidates, function(b){ return !b.disabled; });"
                 "  var stopBtn = document.querySelector('[data-testid=\"stop-button\"], button[aria-label*=\"Stop\" i]');"
