@@ -38,12 +38,7 @@ ssh -N -o ExitOnForwardFailure=yes -L 6080:127.0.0.1:6080 -L 8080:127.0.0.1:8080
 docker compose exec -T web2api cat /data/.login/password
 ```
 
-بعد از ورود، noVNC بسته می‌شود و API روی `http://127.0.0.1:8080/v1` بالا می‌آید. پروفایل در volume می‌ماند. برای ورود دوباره، فایل وضعیت را پاک کنید و کانتینر را ری‌استارت کنید. از `docker compose down -v` برای آپدیت استفاده نکنید، چون volume پروفایل را حذف می‌کند.
-
-```bash
-docker compose exec -T web2api rm -f /data/.authenticated
-docker compose restart web2api
-```
+بعد از ورود و نمایش کادر چت، API به همان تب Chromium متصل می‌شود و روی `http://127.0.0.1:8080/v1` بالا می‌آید. noVNC برای تأیید دستی یا ورود دوباره در دسترس می‌ماند. وقتی ایجنت در حال ارسال پیام است، در پنجرهٔ noVNC تب را تغییر ندهید. پروفایل در volume می‌ماند. از `docker compose down -v` برای آپدیت استفاده نکنید، چون volume پروفایل را حذف می‌کند.
 
 اگر Chromium در لاگ صراحتاً به‌خاطر sandbox یا namespace بالا نیامد، ابتدا امکان sandbox را در تنظیمات میزبان بررسی کنید. روی میزبان اختصاصی می‌شود `W2A_CHROME_NO_SANDBOX=1` را در `.env` گذاشت. در این حالت sandbox داخلی Chromium غیرفعال می‌شود. Compose از کاربر غیر root، شبکهٔ جدا و پورت‌های محدود به loopback میزبان استفاده می‌کند. کنترل مرورگر را عمومی نکنید.
 

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import signal
 import sys
 import time
@@ -73,6 +74,7 @@ class Service:
             ),
             breakers=self._breakers,
             parallel_tabs=cfg.chatgpt.parallel_tabs,
+            existing_target=os.getenv("W2A_EXISTING_TARGET"),
         )
 
         try:

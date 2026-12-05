@@ -1,5 +1,6 @@
 """Docker entry point and local readiness probe."""
 
+import asyncio
 import json
 import os
 import sys
@@ -31,24 +32,14 @@ def main():
         return
 
     os.umask(0o077)
-    state = profile_state(config)
-    if not (state / ".authenticated").is_file():
-        runtime = state / ".login"
-        runtime.mkdir(mode=0o700, exist_ok=True)
-        os.environ["RUNTIME_DIRECTORY"] = str(runtime)
-        os.environ["W2A_LOGIN_MARKER"] = str(state / ".authenticated")
-        print("Waiting for sign-in at the noVNC port. Read the temporary password from /data/.login/password.", flush=True)
-        import subprocess
+    runtime = profile_state(config) / ".login"
+    runtime.mkdir(mode=0o700, exist_ok=True)
+    os.environ["RUNTIME_DIRECTORY"] = str(runtime)
+    os.environ["W2A_USER_DATA_DIR"] = config.chrome.user_data_dir
+    print("Open noVNC to sign in or complete verification. The password is in /data/.login/password.", flush=True)
+    from .server_login import main as run_browser
 
-        result = subprocess.run([sys.executable, "-m", "chatgpt_web2api.server_login"])
-        if result.returncode:
-            raise SystemExit(1)
-
-    os.environ["W2A_REQUIRE_API_KEY"] = "1"
-    os.execv(sys.executable, [
-        sys.executable, "-m", "chatgpt_web2api", "start", "--host", "0.0.0.0",
-        "--port", "8080", "--cdp-port", "9222", "--headless",
-    ])
+    asyncio.run(run_browser(keep_browser=True))
 
 
 if __name__ == "__main__":

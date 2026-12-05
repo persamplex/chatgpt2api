@@ -348,6 +348,7 @@ class CDPDriver:
         breakers: BreakerRegistry | None = None,
         *,
         parallel_tabs: bool = False,
+        existing_target: str | None = None,
     ) -> None:
         self.port = cdp_port
         # PR4/5: when True, owned-tab creation is mandatory (no shared-tab
@@ -402,7 +403,8 @@ class CDPDriver:
         # Chrome's launch tab) never closes a tab it didn't open — preventing
         # tab accumulation across service restarts while preserving the user's
         # open tabs on clean shutdown.
-        self._target_id: str | None = None
+        self._target_id: str | None = existing_target
+        self._existing_target = existing_target
         self._owns_target: bool = False
         # Phase 4 PR2: optional circuit-breaker registry. When set, failure
         # sites record/trip their kind and success sites clear failures /
@@ -511,6 +513,8 @@ class CDPDriver:
             ws_url = self._find_owned_tab_ws()
             if ws_url:
                 logger.info("Reusing tab: %s", self._target_id)
+        if not ws_url and self._existing_target:
+            raise RuntimeError("The browser tab selected at sign-in is unavailable")
         if not ws_url and self.tab_mode == "adopt":
             # Single-process compat: try to adopt an existing chatgpt.com tab.
             ws_url = self._adopt_existing_chatgpt_tab()
@@ -1216,6 +1220,9 @@ class CDPDriver:
         elif gizmo_id:
             url = f"https://chatgpt.com/g/{gizmo_id}/project"
         else:
+            if self._existing_target and await self._blank_chat_ready():
+                self._current_conv_id = None
+                return
             # The bare ``chatgpt.com/`` home shell renders only the hidden
             # fallback textarea (``name=prompt-textarea``, no id, not visible),
             # so neither COMPOSER_SELECTOR nor COMPOSER_FALLBACK_SELECTOR matches
@@ -1236,7 +1243,7 @@ class CDPDriver:
             result = await self._js(
                 "(function() {"
                 "  return JSON.stringify({"
-                f"    ready: !!document.querySelector('{COMPOSER_SELECTOR}') || !!document.querySelector('{COMPOSER_FALLBACK_SELECTOR}'),"
+                f"    ready: !!document.querySelector({json.dumps(COMPOSER_SELECTOR)}) || !!document.querySelector({json.dumps(COMPOSER_FALLBACK_SELECTOR)}),"
                 "    url: location.href"
                 "  });"
                 "})()"
@@ -1262,6 +1269,20 @@ class CDPDriver:
         # Settle time for sentinel init
         await asyncio.sleep(2)
         self._current_conv_id = None
+
+    async def _blank_chat_ready(self) -> bool:
+        editor = json.dumps(COMPOSER_SELECTOR + ", " + COMPOSER_FALLBACK_SELECTOR)
+        return await self._js(
+            "(function() {"
+            "  const url = new URL(location.href);"
+            f"  const editor = document.querySelector({editor});"
+            "  return url.origin === 'https://chatgpt.com' && url.pathname === '/'"
+            "      && !url.searchParams.has('temporary-chat')"
+            "      && !!editor && !!editor.getClientRects().length"
+            "      && !(editor.value || editor.textContent || '').trim()"
+            "      && !document.querySelector('[data-message-author-role=user]');"
+            "})()"
+        ) is True
 
     async def on_temporary_page(self) -> bool:
         return await self._js_strict(
@@ -2110,7 +2131,7 @@ class CDPDriver:
             result = await self._js(
                 "(function() {"
                 "  return JSON.stringify({"
-                f"    ready: !!document.querySelector('{COMPOSER_SELECTOR}') || !!document.querySelector('{COMPOSER_FALLBACK_SELECTOR}'),"
+                f"    ready: !!document.querySelector({json.dumps(COMPOSER_SELECTOR)}) || !!document.querySelector({json.dumps(COMPOSER_FALLBACK_SELECTOR)}),"
                 "    url: location.href"
                 "  });"
                 "})()",
