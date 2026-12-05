@@ -66,6 +66,50 @@ async def stop_process(process):
             await process.wait()
 
 
+async def start_xvnc(runtime_dir, password):
+    """Run a password-protected virtual X display inside Docker."""
+    display = ":99"
+    authority = runtime_dir / "Xauthority"
+    authority.touch(mode=0o600)
+    env = os.environ
+    env["DISPLAY"] = display
+    env["XAUTHORITY"] = str(authority)
+    auth = await asyncio.create_subprocess_exec(
+        "xauth", "add", display, ".", secrets.token_hex(16),
+    )
+    if await auth.wait():
+        raise RuntimeError("Could not configure X display authentication")
+    vnc_auth = runtime_dir / "vnc-auth"
+    with vnc_auth.open("wb") as target:
+        generator = await asyncio.create_subprocess_exec(
+            "tigervncpasswd", "-f", stdin=asyncio.subprocess.PIPE, stdout=target,
+        )
+        await generator.communicate(password.encode() + b"\n")
+    if generator.returncode:
+        raise RuntimeError("Could not configure VNC authentication")
+    return await asyncio.create_subprocess_exec(
+        "Xtigervnc", display, "-geometry", "1280x900", "-depth", "24",
+        "-nolisten", "tcp", "-localhost", "yes", "-rfbport", str(VNC_PORT),
+        "-SecurityTypes", "VncAuth", "-PasswordFile", str(vnc_auth), "-auth", str(authority),
+    )
+
+
+async def wait_for_xvnc(process):
+    async with asyncio.timeout(15):
+        while process.returncode is None:
+            try:
+                reader, writer = await asyncio.open_connection("127.0.0.1", VNC_PORT)
+                try:
+                    if (await asyncio.wait_for(reader.readexactly(12), 2)).startswith(b"RFB "):
+                        return
+                finally:
+                    writer.close()
+                    await writer.wait_closed()
+            except (OSError, EOFError, TimeoutError):
+                await asyncio.sleep(0.3)
+    raise RuntimeError("TigerVNC exited before the display was ready")
+
+
 async def run_login():
     profile = Path(os.environ["W2A_USER_DATA_DIR"])
     runtime_dir = Path(os.environ["RUNTIME_DIRECTORY"])
@@ -80,16 +124,22 @@ async def run_login():
     web_host = os.getenv("W2A_LOGIN_WEB_HOST", "127.0.0.1")
     processes = []
     try:
+        xvnc = os.getenv("W2A_LOGIN_XVNC") == "1"
+        if xvnc:
+            server = await start_xvnc(runtime_dir, password)
+            processes.append(server)
+            await wait_for_xvnc(server)
         chrome = await asyncio.create_subprocess_exec(
             config.chrome.chrome_path, "--remote-debugging-port=0",
             f"--user-data-dir={profile}", "--no-first-run", "--no-default-browser-check",
             "--start-maximized", *config.chrome.extra_args, "https://chatgpt.com/",
         )
         processes.append(chrome)
-        processes.append(await asyncio.create_subprocess_exec(
-            "x11vnc", "-localhost", "-rfbport", str(VNC_PORT), "-passwdfile",
-            str(password_file), "-forever", "-shared", "-noremote",
-        ))
+        if not xvnc:
+            processes.append(await asyncio.create_subprocess_exec(
+                "x11vnc", "-localhost", "-rfbport", str(VNC_PORT), "-passwdfile",
+                str(password_file), "-forever", "-shared", "-noremote",
+            ))
         processes.append(await asyncio.create_subprocess_exec(
             "websockify", "--web=/usr/share/novnc", f"{web_host}:{WEB_PORT}",
             f"127.0.0.1:{VNC_PORT}",
@@ -123,6 +173,8 @@ async def run_login():
         for process in reversed(processes):
             await stop_process(process)
         password_file.unlink(missing_ok=True)
+        for name in ("Xauthority", "vnc-auth"):
+            (runtime_dir / name).unlink(missing_ok=True)
 
 
 async def main():

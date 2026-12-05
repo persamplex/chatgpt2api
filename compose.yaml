@@ -1,5 +1,6 @@
 services:
   web2api:
+    hostname: chatgpt-web2api
     image: ${WEB2API_IMAGE:-chatgpt-web2api:local}
     build: .
     init: false

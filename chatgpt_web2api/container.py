@@ -40,10 +40,7 @@ def main():
         print("Waiting for sign-in at the noVNC port. Read the temporary password from /data/.login/password.", flush=True)
         import subprocess
 
-        result = subprocess.run([
-            "xvfb-run", "-a", "-s", "-screen 0 1280x900x24 -nolisten tcp",
-            sys.executable, "-m", "chatgpt_web2api.server_login",
-        ])
+        result = subprocess.run([sys.executable, "-m", "chatgpt_web2api.server_login"])
         if result.returncode:
             raise SystemExit(1)
 

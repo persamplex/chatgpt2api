@@ -13,6 +13,13 @@ docker compose up -d --build
 WEB2API_IMAGE=ghcr.io/persamplex/chatgpt2api:edge docker compose up -d --no-build --pull always
 ```
 
+اگر دسترسی به GHCR ندارید، artifact به نام `chatgpt-web2api-amd64` را از [Build container](https://github.com/persamplex/chatgpt2api/actions/workflows/container.yml) دانلود و ZIP آن را باز کنید. ایمیج را با این دو دستور بالا بیاورید.
+
+```bash
+docker load -i chatgpt-web2api-amd64.tar.gz
+docker compose up -d --no-build
+```
+
 `W2A_API_KEYS` یک کلید یا چند کلید با جداکنندهٔ ویرگول می‌گیرد. درخواست‌ها با `Authorization: Bearer …` احراز هویت می‌شوند. کلیدها همگی به یک نشست مرورگر وصل‌اند.
 
 ## ورود اول
